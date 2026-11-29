@@ -26,16 +26,37 @@ const EXT_TYPES: Record<string, string> = {
 };
 const typeOf = (f: File) => f.type || EXT_TYPES[f.name.split('.').pop()?.toLowerCase() ?? ''] || '';
 
-// Cuenta páginas de un PDF sin librerías: busca los objetos /Type /Page.
+// Cuenta las páginas reales de un PDF recorriendo su árbol de páginas (pdf-lib).
+// Buscar "/Type /Page" en el texto cuenta de más: un PDF editado o vuelto a guardar
+// conserva las versiones viejas de cada página y a veces páginas sueltas que no se ven.
 async function countPages(file: File): Promise<number | null> {
   const t = typeOf(file);
   if (t.startsWith('image/')) return 1;
   if (t !== 'application/pdf') return null;
-  const text = new TextDecoder('latin1').decode(await file.arrayBuffer());
-  const pages = text.match(/\/Type\s*\/Page(?![a-zA-Z])/g)?.length ?? 0;
-  if (pages > 0) return pages;
-  const counts = [...text.matchAll(/\/Count\s+(\d+)/g)].map((m) => Number(m[1]));
-  return counts.length ? Math.max(...counts) : null;
+  const bytes = await file.arrayBuffer();
+  try {
+    const { PDFDocument } = await import('pdf-lib');
+    const doc = await PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false, throwOnInvalidObject: false });
+    const n = doc.getPageCount();
+    if (n > 0) return n;
+  } catch { /* PDF raro o dañado: probamos a mano */ }
+  return countPagesByText(new TextDecoder('latin1').decode(bytes));
+}
+
+// Respaldo sin librería: toma solo la última versión de cada objeto y usa el /Count
+// del árbol de páginas (no el de los marcadores, que también usa /Count).
+function countPagesByText(text: string): number | null {
+  const latest = new Map<string, string>();
+  for (const m of text.matchAll(/(\d+)\s+(\d+)\s+obj\b([\s\S]*?)\bendobj/g)) latest.set(`${m[1]} ${m[2]}`, m[3]);
+  let pages = 0;
+  let treeCount = 0;
+  for (const body of latest.values()) {
+    if (/\/Type\s*\/Pages(?![a-zA-Z])/.test(body)) {
+      const c = Number(body.match(/\/Count\s+(\d+)/)?.[1] ?? 0);
+      if (c > treeCount) treeCount = c;
+    } else if (/\/Type\s*\/Page(?![a-zA-Z])/.test(body)) pages++;
+  }
+  return treeCount || pages || null;
 }
 
 const safeName = (name: string) =>
